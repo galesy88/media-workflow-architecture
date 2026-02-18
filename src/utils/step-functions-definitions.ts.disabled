@@ -1,0 +1,847 @@
+/**
+ * Step Functions State Machine Definitions
+ * Defines workflow state machines for different media types
+ */
+
+import { 
+  StateMachineDefinition, 
+  Pass, 
+  Task, 
+  Choice, 
+  Parallel, 
+  Wait, 
+  Succeed, 
+  Fail,
+  Condition,
+  JsonPath,
+  TaskInput,
+  IntegrationPattern
+} from 'aws-cdk-lib/aws-stepfunctions';
+import { 
+  LambdaInvoke, 
+  SnsPublish, 
+  DynamoUpdateItem, 
+  DynamoPutItem 
+} from 'aws-cdk-lib/aws-stepfunctions-tasks';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+
+export interface WorkflowDefinitionConfig {
+  classificationLambda: lambda.Function;
+  processingLambda: lambda.Function;
+  notificationTopic: sns.Topic;
+  metadataTable: dynamodb.Table;
+  workflowTable: dynamodb.Table;
+}
+
+/**
+ * Creates the image processing workflow state machine
+ */
+export function createImageProcessingWorkflow(config: WorkflowDefinitionConfig): StateMachineDefinition {
+  const { classificationLambda, processingLambda, notificationTopic, metadataTable, workflowTable } = config;
+
+  // Start workflow step
+  const startWorkflow = new DynamoPutItem('Start Image Workflow', {
+    table: workflowTable,
+    item: {
+      executionId: DynamoPutItem.attribute(JsonPath.stringAt('$$.Execution.Name')),
+      fileId: DynamoPutItem.attribute(JsonPath.stringAt('$.fileId')),
+      workflowType: DynamoPutItem.attribute('image-processing'),
+      status: DynamoPutItem.attribute('running'),
+      createdAt: DynamoPutItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+      input: DynamoPutItem.attribute(JsonPath.entirePayload)
+    }
+  });
+
+  // Classification step
+  const classifyImage = new LambdaInvoke('Classify Image', {
+    lambdaFunction: classificationLambda,
+    payload: TaskInput.fromObject({
+      fileId: JsonPath.stringAt('$.fileId'),
+      bucketName: JsonPath.stringAt('$.bucketName'),
+      objectKey: JsonPath.stringAt('$.objectKey'),
+      mediaType: JsonPath.stringAt('$.mediaType'),
+      operation: 'classify'
+    }),
+    resultPath: '$.classificationResult'
+  });
+
+  // Update metadata with classification results
+  const updateMetadata = new DynamoUpdateItem('Update Metadata', {
+    table: metadataTable,
+    key: {
+      fileId: DynamoUpdateItem.attribute(JsonPath.stringAt('$.fileId'))
+    },
+    updateExpression: 'SET #status = :status, #classification = :classification, #updatedAt = :updatedAt',
+    expressionAttributeNames: {
+      '#status': 'status',
+      '#classification': 'classification',
+      '#updatedAt': 'updatedAt'
+    },
+    expressionAttributeValues: {
+      ':status': DynamoUpdateItem.attribute('classified'),
+      ':classification': DynamoUpdateItem.attribute(JsonPath.objectAt('$.classificationResult')),
+      ':updatedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime'))
+    },
+    resultPath: JsonPath.DISCARD
+  });
+
+  // Check if processing is required
+  const checkProcessingRequired = new Choice('Processing Required?')
+    .when(
+      Condition.isPresent('$.processingRequests'),
+      createImageProcessingBranch(processingLambda, metadataTable)
+    )
+    .otherwise(
+      new Pass('No Processing Required', {
+        result: { processed: false }
+      })
+    );
+
+  // Complete workflow
+  const completeWorkflow = new Parallel('Complete Workflow', {
+    resultPath: '$.completionResults'
+  })
+    .branch(
+      // Update workflow status
+      new DynamoUpdateItem('Update Workflow Status', {
+        table: workflowTable,
+        key: {
+          executionId: DynamoUpdateItem.attribute(JsonPath.stringAt('$$.Execution.Name'))
+        },
+        updateExpression: 'SET #status = :status, #completedAt = :completedAt, #output = :output',
+        expressionAttributeNames: {
+          '#status': 'status',
+          '#completedAt': 'completedAt',
+          '#output': 'output'
+        },
+        expressionAttributeValues: {
+          ':status': DynamoUpdateItem.attribute('completed'),
+          ':completedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+          ':output': DynamoUpdateItem.attribute(JsonPath.entirePayload)
+        }
+      })
+    )
+    .branch(
+      // Send completion notification
+      new SnsPublish('Send Completion Notification', {
+        topic: notificationTopic,
+        message: TaskInput.fromObject({
+          eventType: 'workflow.completed',
+          fileId: JsonPath.stringAt('$.fileId'),
+          workflowType: 'image-processing',
+          timestamp: JsonPath.stringAt('$$.State.EnteredTime'),
+          source: 'step-functions'
+        })
+      })
+    );
+
+  const success = new Succeed('Workflow Completed');
+
+  // Error handling
+  const handleError = new Parallel('Handle Error', {
+    resultPath: '$.errorHandling'
+  })
+    .branch(
+      // Update workflow status to failed
+      new DynamoUpdateItem('Update Workflow Status Failed', {
+        table: workflowTable,
+        key: {
+          executionId: DynamoUpdateItem.attribute(JsonPath.stringAt('$$.Execution.Name'))
+        },
+        updateExpression: 'SET #status = :status, #completedAt = :completedAt, #error = :error',
+        expressionAttributeNames: {
+          '#status': 'status',
+          '#completedAt': 'completedAt',
+          '#error': 'error'
+        },
+        expressionAttributeValues: {
+          ':status': DynamoUpdateItem.attribute('failed'),
+          ':completedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+          ':error': DynamoUpdateItem.attribute(JsonPath.stringAt('$.Error'))
+        }
+      })
+    )
+    .branch(
+      // Send error notification
+      new SnsPublish('Send Error Notification', {
+        topic: notificationTopic,
+        message: TaskInput.fromObject({
+          eventType: 'workflow.failed',
+          fileId: JsonPath.stringAt('$.fileId'),
+          workflowType: 'image-processing',
+          error: JsonPath.stringAt('$.Error'),
+          timestamp: JsonPath.stringAt('$$.State.EnteredTime'),
+          source: 'step-functions'
+        })
+      })
+    );
+
+  const failure = new Fail('Workflow Failed');
+
+  // Chain the steps together
+  const definition = startWorkflow
+    .next(classifyImage)
+    .next(updateMetadata)
+    .next(checkProcessingRequired)
+    .next(completeWorkflow)
+    .next(success);
+
+  // Add error handling to all steps
+  startWorkflow.addCatch(handleError.next(failure));
+  classifyImage.addCatch(handleError.next(failure));
+  updateMetadata.addCatch(handleError.next(failure));
+  completeWorkflow.addCatch(handleError.next(failure));
+
+  return definition;
+}
+
+/**
+ * Creates the video processing workflow state machine
+ */
+export function createVideoProcessingWorkflow(config: WorkflowDefinitionConfig): StateMachineDefinition {
+  const { classificationLambda, processingLambda, notificationTopic, metadataTable, workflowTable } = config;
+
+  // Start workflow step
+  const startWorkflow = new DynamoPutItem('Start Video Workflow', {
+    table: workflowTable,
+    item: {
+      executionId: DynamoPutItem.attribute(JsonPath.stringAt('$$.Execution.Name')),
+      fileId: DynamoPutItem.attribute(JsonPath.stringAt('$.fileId')),
+      workflowType: DynamoPutItem.attribute('video-processing'),
+      status: DynamoPutItem.attribute('running'),
+      createdAt: DynamoPutItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+      input: DynamoPutItem.attribute(JsonPath.entirePayload)
+    }
+  });
+
+  // Classification step
+  const classifyVideo = new LambdaInvoke('Classify Video', {
+    lambdaFunction: classificationLambda,
+    payload: TaskInput.fromObject({
+      fileId: JsonPath.stringAt('$.fileId'),
+      bucketName: JsonPath.stringAt('$.bucketName'),
+      objectKey: JsonPath.stringAt('$.objectKey'),
+      mediaType: JsonPath.stringAt('$.mediaType'),
+      operation: 'classify'
+    }),
+    resultPath: '$.classificationResult'
+  });
+
+  // Update metadata with classification results
+  const updateMetadata = new DynamoUpdateItem('Update Metadata', {
+    table: metadataTable,
+    key: {
+      fileId: DynamoUpdateItem.attribute(JsonPath.stringAt('$.fileId'))
+    },
+    updateExpression: 'SET #status = :status, #classification = :classification, #updatedAt = :updatedAt',
+    expressionAttributeNames: {
+      '#status': 'status',
+      '#classification': 'classification',
+      '#updatedAt': 'updatedAt'
+    },
+    expressionAttributeValues: {
+      ':status': DynamoUpdateItem.attribute('classified'),
+      ':classification': DynamoUpdateItem.attribute(JsonPath.objectAt('$.classificationResult')),
+      ':updatedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime'))
+    },
+    resultPath: JsonPath.DISCARD
+  });
+
+  // Video processing requires parallel operations
+  const processVideo = new Parallel('Process Video', {
+    resultPath: '$.processingResults'
+  })
+    .branch(
+      // Generate thumbnail
+      new LambdaInvoke('Generate Thumbnail', {
+        lambdaFunction: processingLambda,
+        payload: TaskInput.fromObject({
+          fileId: JsonPath.stringAt('$.fileId'),
+          bucketName: JsonPath.stringAt('$.bucketName'),
+          objectKey: JsonPath.stringAt('$.objectKey'),
+          operation: 'thumbnail',
+          parameters: {
+            timeOffset: 5,
+            format: 'jpeg',
+            quality: 'high'
+          }
+        })
+      })
+    )
+    .branch(
+      // Extract metadata
+      new LambdaInvoke('Extract Video Metadata', {
+        lambdaFunction: processingLambda,
+        payload: TaskInput.fromObject({
+          fileId: JsonPath.stringAt('$.fileId'),
+          bucketName: JsonPath.stringAt('$.bucketName'),
+          objectKey: JsonPath.stringAt('$.objectKey'),
+          operation: 'extract-metadata'
+        })
+      })
+    );
+
+  // Check if additional processing is required
+  const checkAdditionalProcessing = new Choice('Additional Processing Required?')
+    .when(
+      Condition.isPresent('$.processingRequests'),
+      createVideoProcessingBranch(processingLambda, metadataTable)
+    )
+    .otherwise(
+      new Pass('No Additional Processing Required', {
+        result: { additionalProcessing: false }
+      })
+    );
+
+  // Complete workflow
+  const completeWorkflow = new Parallel('Complete Video Workflow', {
+    resultPath: '$.completionResults'
+  })
+    .branch(
+      new DynamoUpdateItem('Update Workflow Status', {
+        table: workflowTable,
+        key: {
+          executionId: DynamoUpdateItem.attribute(JsonPath.stringAt('$$.Execution.Name'))
+        },
+        updateExpression: 'SET #status = :status, #completedAt = :completedAt, #output = :output',
+        expressionAttributeNames: {
+          '#status': 'status',
+          '#completedAt': 'completedAt',
+          '#output': 'output'
+        },
+        expressionAttributeValues: {
+          ':status': DynamoUpdateItem.attribute('completed'),
+          ':completedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+          ':output': DynamoUpdateItem.attribute(JsonPath.entirePayload)
+        }
+      })
+    )
+    .branch(
+      new SnsPublish('Send Video Completion Notification', {
+        topic: notificationTopic,
+        message: TaskInput.fromObject({
+          eventType: 'workflow.completed',
+          fileId: JsonPath.stringAt('$.fileId'),
+          workflowType: 'video-processing',
+          timestamp: JsonPath.stringAt('$$.State.EnteredTime'),
+          source: 'step-functions'
+        })
+      })
+    );
+
+  const success = new Succeed('Video Workflow Completed');
+
+  // Error handling
+  const handleError = new Parallel('Handle Video Error', {
+    resultPath: '$.errorHandling'
+  })
+    .branch(
+      new DynamoUpdateItem('Update Video Workflow Status Failed', {
+        table: workflowTable,
+        key: {
+          executionId: DynamoUpdateItem.attribute(JsonPath.stringAt('$$.Execution.Name'))
+        },
+        updateExpression: 'SET #status = :status, #completedAt = :completedAt, #error = :error',
+        expressionAttributeNames: {
+          '#status': 'status',
+          '#completedAt': 'completedAt',
+          '#error': 'error'
+        },
+        expressionAttributeValues: {
+          ':status': DynamoUpdateItem.attribute('failed'),
+          ':completedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+          ':error': DynamoUpdateItem.attribute(JsonPath.stringAt('$.Error'))
+        }
+      })
+    )
+    .branch(
+      new SnsPublish('Send Video Error Notification', {
+        topic: notificationTopic,
+        message: TaskInput.fromObject({
+          eventType: 'workflow.failed',
+          fileId: JsonPath.stringAt('$.fileId'),
+          workflowType: 'video-processing',
+          error: JsonPath.stringAt('$.Error'),
+          timestamp: JsonPath.stringAt('$$.State.EnteredTime'),
+          source: 'step-functions'
+        })
+      })
+    );
+
+  const failure = new Fail('Video Workflow Failed');
+
+  // Chain the steps together
+  const definition = startWorkflow
+    .next(classifyVideo)
+    .next(updateMetadata)
+    .next(processVideo)
+    .next(checkAdditionalProcessing)
+    .next(completeWorkflow)
+    .next(success);
+
+  // Add error handling
+  startWorkflow.addCatch(handleError.next(failure));
+  classifyVideo.addCatch(handleError.next(failure));
+  updateMetadata.addCatch(handleError.next(failure));
+  processVideo.addCatch(handleError.next(failure));
+  completeWorkflow.addCatch(handleError.next(failure));
+
+  return definition;
+}
+
+/**
+ * Creates the document processing workflow state machine
+ */
+export function createDocumentProcessingWorkflow(config: WorkflowDefinitionConfig): StateMachineDefinition {
+  const { classificationLambda, processingLambda, notificationTopic, metadataTable, workflowTable } = config;
+
+  // Start workflow step
+  const startWorkflow = new DynamoPutItem('Start Document Workflow', {
+    table: workflowTable,
+    item: {
+      executionId: DynamoPutItem.attribute(JsonPath.stringAt('$$.Execution.Name')),
+      fileId: DynamoPutItem.attribute(JsonPath.stringAt('$.fileId')),
+      workflowType: DynamoPutItem.attribute('document-processing'),
+      status: DynamoPutItem.attribute('running'),
+      createdAt: DynamoPutItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+      input: DynamoPutItem.attribute(JsonPath.entirePayload)
+    }
+  });
+
+  // Classification and text extraction in parallel
+  const classifyAndExtract = new Parallel('Classify and Extract Text', {
+    resultPath: '$.analysisResults'
+  })
+    .branch(
+      // Classification
+      new LambdaInvoke('Classify Document', {
+        lambdaFunction: classificationLambda,
+        payload: TaskInput.fromObject({
+          fileId: JsonPath.stringAt('$.fileId'),
+          bucketName: JsonPath.stringAt('$.bucketName'),
+          objectKey: JsonPath.stringAt('$.objectKey'),
+          mediaType: JsonPath.stringAt('$.mediaType'),
+          operation: 'classify'
+        })
+      })
+    )
+    .branch(
+      // Text extraction
+      new LambdaInvoke('Extract Text', {
+        lambdaFunction: processingLambda,
+        payload: TaskInput.fromObject({
+          fileId: JsonPath.stringAt('$.fileId'),
+          bucketName: JsonPath.stringAt('$.bucketName'),
+          objectKey: JsonPath.stringAt('$.objectKey'),
+          operation: 'extract-text'
+        })
+      })
+    );
+
+  // Update metadata with analysis results
+  const updateMetadata = new DynamoUpdateItem('Update Document Metadata', {
+    table: metadataTable,
+    key: {
+      fileId: DynamoUpdateItem.attribute(JsonPath.stringAt('$.fileId'))
+    },
+    updateExpression: 'SET #status = :status, #analysis = :analysis, #updatedAt = :updatedAt',
+    expressionAttributeNames: {
+      '#status': 'status',
+      '#analysis': 'analysis',
+      '#updatedAt': 'updatedAt'
+    },
+    expressionAttributeValues: {
+      ':status': DynamoUpdateItem.attribute('analyzed'),
+      ':analysis': DynamoUpdateItem.attribute(JsonPath.objectAt('$.analysisResults')),
+      ':updatedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime'))
+    },
+    resultPath: JsonPath.DISCARD
+  });
+
+  // Check if format conversion is required
+  const checkConversion = new Choice('Format Conversion Required?')
+    .when(
+      Condition.isPresent('$.processingRequests'),
+      createDocumentProcessingBranch(processingLambda, metadataTable)
+    )
+    .otherwise(
+      new Pass('No Conversion Required', {
+        result: { converted: false }
+      })
+    );
+
+  // Complete workflow
+  const completeWorkflow = new Parallel('Complete Document Workflow', {
+    resultPath: '$.completionResults'
+  })
+    .branch(
+      new DynamoUpdateItem('Update Document Workflow Status', {
+        table: workflowTable,
+        key: {
+          executionId: DynamoUpdateItem.attribute(JsonPath.stringAt('$$.Execution.Name'))
+        },
+        updateExpression: 'SET #status = :status, #completedAt = :completedAt, #output = :output',
+        expressionAttributeNames: {
+          '#status': 'status',
+          '#completedAt': 'completedAt',
+          '#output': 'output'
+        },
+        expressionAttributeValues: {
+          ':status': DynamoUpdateItem.attribute('completed'),
+          ':completedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+          ':output': DynamoUpdateItem.attribute(JsonPath.entirePayload)
+        }
+      })
+    )
+    .branch(
+      new SnsPublish('Send Document Completion Notification', {
+        topic: notificationTopic,
+        message: TaskInput.fromObject({
+          eventType: 'workflow.completed',
+          fileId: JsonPath.stringAt('$.fileId'),
+          workflowType: 'document-processing',
+          timestamp: JsonPath.stringAt('$$.State.EnteredTime'),
+          source: 'step-functions'
+        })
+      })
+    );
+
+  const success = new Succeed('Document Workflow Completed');
+
+  // Error handling
+  const handleError = new Parallel('Handle Document Error', {
+    resultPath: '$.errorHandling'
+  })
+    .branch(
+      new DynamoUpdateItem('Update Document Workflow Status Failed', {
+        table: workflowTable,
+        key: {
+          executionId: DynamoUpdateItem.attribute(JsonPath.stringAt('$$.Execution.Name'))
+        },
+        updateExpression: 'SET #status = :status, #completedAt = :completedAt, #error = :error',
+        expressionAttributeNames: {
+          '#status': 'status',
+          '#completedAt': 'completedAt',
+          '#error': 'error'
+        },
+        expressionAttributeValues: {
+          ':status': DynamoUpdateItem.attribute('failed'),
+          ':completedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+          ':error': DynamoUpdateItem.attribute(JsonPath.stringAt('$.Error'))
+        }
+      })
+    )
+    .branch(
+      new SnsPublish('Send Document Error Notification', {
+        topic: notificationTopic,
+        message: TaskInput.fromObject({
+          eventType: 'workflow.failed',
+          fileId: JsonPath.stringAt('$.fileId'),
+          workflowType: 'document-processing',
+          error: JsonPath.stringAt('$.Error'),
+          timestamp: JsonPath.stringAt('$$.State.EnteredTime'),
+          source: 'step-functions'
+        })
+      })
+    );
+
+  const failure = new Fail('Document Workflow Failed');
+
+  // Chain the steps together
+  const definition = startWorkflow
+    .next(classifyAndExtract)
+    .next(updateMetadata)
+    .next(checkConversion)
+    .next(completeWorkflow)
+    .next(success);
+
+  // Add error handling
+  startWorkflow.addCatch(handleError.next(failure));
+  classifyAndExtract.addCatch(handleError.next(failure));
+  updateMetadata.addCatch(handleError.next(failure));
+  completeWorkflow.addCatch(handleError.next(failure));
+
+  return definition;
+}
+
+/**
+ * Creates the generic processing workflow for unknown media types
+ */
+export function createGenericProcessingWorkflow(config: WorkflowDefinitionConfig): StateMachineDefinition {
+  const { classificationLambda, processingLambda, notificationTopic, metadataTable, workflowTable } = config;
+
+  // Start workflow step
+  const startWorkflow = new DynamoPutItem('Start Generic Workflow', {
+    table: workflowTable,
+    item: {
+      executionId: DynamoPutItem.attribute(JsonPath.stringAt('$$.Execution.Name')),
+      fileId: DynamoPutItem.attribute(JsonPath.stringAt('$.fileId')),
+      workflowType: DynamoPutItem.attribute('generic-processing'),
+      status: DynamoPutItem.attribute('running'),
+      createdAt: DynamoPutItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+      input: DynamoPutItem.attribute(JsonPath.entirePayload)
+    }
+  });
+
+  // Basic classification
+  const classifyFile = new LambdaInvoke('Classify File', {
+    lambdaFunction: classificationLambda,
+    payload: TaskInput.fromObject({
+      fileId: JsonPath.stringAt('$.fileId'),
+      bucketName: JsonPath.stringAt('$.bucketName'),
+      objectKey: JsonPath.stringAt('$.objectKey'),
+      mediaType: JsonPath.stringAt('$.mediaType'),
+      operation: 'classify'
+    }),
+    resultPath: '$.classificationResult'
+  });
+
+  // Update metadata
+  const updateMetadata = new DynamoUpdateItem('Update Generic Metadata', {
+    table: metadataTable,
+    key: {
+      fileId: DynamoUpdateItem.attribute(JsonPath.stringAt('$.fileId'))
+    },
+    updateExpression: 'SET #status = :status, #classification = :classification, #updatedAt = :updatedAt',
+    expressionAttributeNames: {
+      '#status': 'status',
+      '#classification': 'classification',
+      '#updatedAt': 'updatedAt'
+    },
+    expressionAttributeValues: {
+      ':status': DynamoUpdateItem.attribute('classified'),
+      ':classification': DynamoUpdateItem.attribute(JsonPath.objectAt('$.classificationResult')),
+      ':updatedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime'))
+    },
+    resultPath: JsonPath.DISCARD
+  });
+
+  // Complete workflow
+  const completeWorkflow = new Parallel('Complete Generic Workflow', {
+    resultPath: '$.completionResults'
+  })
+    .branch(
+      new DynamoUpdateItem('Update Generic Workflow Status', {
+        table: workflowTable,
+        key: {
+          executionId: DynamoUpdateItem.attribute(JsonPath.stringAt('$$.Execution.Name'))
+        },
+        updateExpression: 'SET #status = :status, #completedAt = :completedAt, #output = :output',
+        expressionAttributeNames: {
+          '#status': 'status',
+          '#completedAt': 'completedAt',
+          '#output': 'output'
+        },
+        expressionAttributeValues: {
+          ':status': DynamoUpdateItem.attribute('completed'),
+          ':completedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+          ':output': DynamoUpdateItem.attribute(JsonPath.entirePayload)
+        }
+      })
+    )
+    .branch(
+      new SnsPublish('Send Generic Completion Notification', {
+        topic: notificationTopic,
+        message: TaskInput.fromObject({
+          eventType: 'workflow.completed',
+          fileId: JsonPath.stringAt('$.fileId'),
+          workflowType: 'generic-processing',
+          timestamp: JsonPath.stringAt('$$.State.EnteredTime'),
+          source: 'step-functions'
+        })
+      })
+    );
+
+  const success = new Succeed('Generic Workflow Completed');
+
+  // Error handling
+  const handleError = new Parallel('Handle Generic Error', {
+    resultPath: '$.errorHandling'
+  })
+    .branch(
+      new DynamoUpdateItem('Update Generic Workflow Status Failed', {
+        table: workflowTable,
+        key: {
+          executionId: DynamoUpdateItem.attribute(JsonPath.stringAt('$$.Execution.Name'))
+        },
+        updateExpression: 'SET #status = :status, #completedAt = :completedAt, #error = :error',
+        expressionAttributeNames: {
+          '#status': 'status',
+          '#completedAt': 'completedAt',
+          '#error': 'error'
+        },
+        expressionAttributeValues: {
+          ':status': DynamoUpdateItem.attribute('failed'),
+          ':completedAt': DynamoUpdateItem.attribute(JsonPath.stringAt('$$.State.EnteredTime')),
+          ':error': DynamoUpdateItem.attribute(JsonPath.stringAt('$.Error'))
+        }
+      })
+    )
+    .branch(
+      new SnsPublish('Send Generic Error Notification', {
+        topic: notificationTopic,
+        message: TaskInput.fromObject({
+          eventType: 'workflow.failed',
+          fileId: JsonPath.stringAt('$.fileId'),
+          workflowType: 'generic-processing',
+          error: JsonPath.stringAt('$.Error'),
+          timestamp: JsonPath.stringAt('$$.State.EnteredTime'),
+          source: 'step-functions'
+        })
+      })
+    );
+
+  const failure = new Fail('Generic Workflow Failed');
+
+  // Chain the steps together
+  const definition = startWorkflow
+    .next(classifyFile)
+    .next(updateMetadata)
+    .next(completeWorkflow)
+    .next(success);
+
+  // Add error handling
+  startWorkflow.addCatch(handleError.next(failure));
+  classifyFile.addCatch(handleError.next(failure));
+  updateMetadata.addCatch(handleError.next(failure));
+  completeWorkflow.addCatch(handleError.next(failure));
+
+  return definition;
+}
+
+/**
+ * Helper function to create image processing branch
+ */
+function createImageProcessingBranch(processingLambda: lambda.Function, metadataTable: dynamodb.Table) {
+  return new Parallel('Process Image Operations', {
+    resultPath: '$.imageProcessingResults'
+  })
+    .branch(
+      // Resize operation
+      new Choice('Resize Required?')
+        .when(
+          Condition.stringMatches('$.processingRequests[0].type', 'resize'),
+          new LambdaInvoke('Resize Image', {
+            lambdaFunction: processingLambda,
+            payload: TaskInput.fromObject({
+              fileId: JsonPath.stringAt('$.fileId'),
+              bucketName: JsonPath.stringAt('$.bucketName'),
+              objectKey: JsonPath.stringAt('$.objectKey'),
+              operation: 'resize',
+              parameters: JsonPath.objectAt('$.processingRequests[0].parameters')
+            })
+          })
+        )
+        .otherwise(new Pass('Skip Resize'))
+    )
+    .branch(
+      // Format conversion
+      new Choice('Convert Required?')
+        .when(
+          Condition.stringMatches('$.processingRequests[0].type', 'convert'),
+          new LambdaInvoke('Convert Image', {
+            lambdaFunction: processingLambda,
+            payload: TaskInput.fromObject({
+              fileId: JsonPath.stringAt('$.fileId'),
+              bucketName: JsonPath.stringAt('$.bucketName'),
+              objectKey: JsonPath.stringAt('$.objectKey'),
+              operation: 'convert',
+              parameters: JsonPath.objectAt('$.processingRequests[0].parameters')
+            })
+          })
+        )
+        .otherwise(new Pass('Skip Convert'))
+    );
+}
+
+/**
+ * Helper function to create video processing branch
+ */
+function createVideoProcessingBranch(processingLambda: lambda.Function, metadataTable: dynamodb.Table) {
+  return new Parallel('Process Video Operations', {
+    resultPath: '$.videoProcessingResults'
+  })
+    .branch(
+      // Trim operation
+      new Choice('Trim Required?')
+        .when(
+          Condition.stringMatches('$.processingRequests[0].type', 'trim'),
+          new LambdaInvoke('Trim Video', {
+            lambdaFunction: processingLambda,
+            payload: TaskInput.fromObject({
+              fileId: JsonPath.stringAt('$.fileId'),
+              bucketName: JsonPath.stringAt('$.bucketName'),
+              objectKey: JsonPath.stringAt('$.objectKey'),
+              operation: 'trim',
+              parameters: JsonPath.objectAt('$.processingRequests[0].parameters')
+            })
+          })
+        )
+        .otherwise(new Pass('Skip Trim'))
+    )
+    .branch(
+      // Transcode operation
+      new Choice('Transcode Required?')
+        .when(
+          Condition.stringMatches('$.processingRequests[0].type', 'transcode'),
+          new LambdaInvoke('Transcode Video', {
+            lambdaFunction: processingLambda,
+            payload: TaskInput.fromObject({
+              fileId: JsonPath.stringAt('$.fileId'),
+              bucketName: JsonPath.stringAt('$.bucketName'),
+              objectKey: JsonPath.stringAt('$.objectKey'),
+              operation: 'transcode',
+              parameters: JsonPath.objectAt('$.processingRequests[0].parameters')
+            })
+          })
+        )
+        .otherwise(new Pass('Skip Transcode'))
+    );
+}
+
+/**
+ * Helper function to create document processing branch
+ */
+function createDocumentProcessingBranch(processingLambda: lambda.Function, metadataTable: dynamodb.Table) {
+  return new Parallel('Process Document Operations', {
+    resultPath: '$.documentProcessingResults'
+  })
+    .branch(
+      // Format conversion
+      new Choice('Document Convert Required?')
+        .when(
+          Condition.stringMatches('$.processingRequests[0].type', 'convert'),
+          new LambdaInvoke('Convert Document', {
+            lambdaFunction: processingLambda,
+            payload: TaskInput.fromObject({
+              fileId: JsonPath.stringAt('$.fileId'),
+              bucketName: JsonPath.stringAt('$.bucketName'),
+              objectKey: JsonPath.stringAt('$.objectKey'),
+              operation: 'convert',
+              parameters: JsonPath.objectAt('$.processingRequests[0].parameters')
+            })
+          })
+        )
+        .otherwise(new Pass('Skip Document Convert'))
+    )
+    .branch(
+      // OCR operation
+      new Choice('OCR Required?')
+        .when(
+          Condition.stringMatches('$.processingRequests[0].type', 'ocr'),
+          new LambdaInvoke('OCR Document', {
+            lambdaFunction: processingLambda,
+            payload: TaskInput.fromObject({
+              fileId: JsonPath.stringAt('$.fileId'),
+              bucketName: JsonPath.stringAt('$.bucketName'),
+              objectKey: JsonPath.stringAt('$.objectKey'),
+              operation: 'ocr',
+              parameters: JsonPath.objectAt('$.processingRequests[0].parameters')
+            })
+          })
+        )
+        .otherwise(new Pass('Skip OCR'))
+    );
+}

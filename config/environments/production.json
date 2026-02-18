@@ -1,0 +1,66 @@
+{
+  "environment": "production",
+  "stackName": "MediaWorkflowProd",
+  "region": "us-east-1",
+  "account": "${CDK_DEFAULT_ACCOUNT}",
+  "parameters": {
+    "enableDetailedMonitoring": true,
+    "enableXRayTracing": true,
+    "logRetentionDays": 90,
+    "enableDebugLogging": false,
+    "costOptimization": true
+  },
+  "resources": {
+    "s3": {
+      "bucketPrefix": "media-workflow-prod",
+      "enableVersioning": true,
+      "lifecycleRules": {
+        "transitionToIA": 30,
+        "transitionToGlacier": 90,
+        "transitionToDeepArchive": 180,
+        "deleteAfterDays": 2555
+      }
+    },
+    "dynamodb": {
+      "tablePrefix": "MediaWorkflowProd",
+      "billingMode": "ON_DEMAND",
+      "pointInTimeRecovery": true,
+      "deletionProtection": true
+    },
+    "lambda": {
+      "memorySize": 2048,
+      "timeout": 900,
+      "reservedConcurrency": 100,
+      "enableDeadLetterQueue": true
+    },
+    "eventbridge": {
+      "customBusName": "media-workflow-prod-bus",
+      "enableReplay": true
+    },
+    "sqs": {
+      "visibilityTimeout": 900,
+      "messageRetentionPeriod": 1209600,
+      "maxReceiveCount": 5
+    },
+    "sns": {
+      "topicPrefix": "media-workflow-prod"
+    },
+    "stepFunctions": {
+      "stateMachinePrefix": "MediaWorkflowProd",
+      "enableLogging": true,
+      "logLevel": "ERROR"
+    }
+  },
+  "monitoring": {
+    "cloudwatchDashboard": true,
+    "alarmNotifications": true,
+    "customMetrics": true,
+    "errorAlerts": true
+  },
+  "security": {
+    "enableEncryption": true,
+    "kmsKeyRotation": true,
+    "enableAccessLogging": true,
+    "restrictedAccess": true
+  }
+}
